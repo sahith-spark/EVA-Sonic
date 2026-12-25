@@ -9,11 +9,11 @@ permissions:
 jobs:
   train:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
 
     env:
-      OMP_NUM_THREADS: "2"
-      MKL_NUM_THREADS: "2"
+      OMP_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
 
     steps:
       - uses: actions/checkout@v4
@@ -25,15 +25,15 @@ jobs:
       - name: Install training dependencies
         run: |
           pip install torch --index-url https://download.pytorch.org/whl/cpu
-          pip install numpy soundfile
+          pip install numpy soundfile scipy
 
-      - name: Download real music training data
+      - name: Download source recordings
         run: |
-          curl --fail --location --retry 2 \
-            "https://media.githubusercontent.com/media/sevagh/OnAir-Music-Dataset/main/OnAir-Music-Dataset-v4-misc.zip" \
-            -o dataset.zip
+          curl --fail --location --retry 2 'https://media.githubusercontent.com/media/sevagh/OnAir-Music-Dataset/main/OnAir-Music-Dataset-v4-misc.zip' -o dataset.zip
 
-          unzip -tq dataset.zip
+          curl --fail --location --retry 2 'https://zenodo.org/records/1203819/files/VocalSet11.zip?download=1' -o vocalset.zip
+
+          echo '0c09396242f946e7111ad7d8fc649b81  vocalset.zip' | md5sum -c -
 
       - name: Prepare aligned music stems
         run: |
@@ -45,59 +45,56 @@ jobs:
           import soundfile as sf
 
           stems = (
-              "vocals", "drums", "bass",
-              "guitar", "piano", "other"
+              'vocals', 'drums', 'bass',
+              'guitar', 'piano', 'other'
           )
 
           tracks = {
-              "Under My Skin": {
-                  "vocals": ["Vox.wav"],
-                  "drums": [
-                      "Break Drums.wav",
-                      "Build Drums.wav",
-                      "Kick.wav",
-                      "Snare.wav"
+              'Under My Skin': {
+                  'vocals': ['Vox.wav'],
+                  'drums': [
+                      'Break Drums.wav',
+                      'Build Drums.wav',
+                      'Kick.wav',
+                      'Snare.wav'
                   ],
-                  "bass": ["Bass.wav"],
-                  "guitar": ["Guitar.wav"],
-                  "piano": ["Piano.wav"],
-                  "other": [
-                      "Chords.wav",
-                      "FX, Ambience, Drones.wav"
+                  'bass': ['Bass.wav'],
+                  'guitar': ['Guitar.wav'],
+                  'piano': ['Piano.wav'],
+                  'other': [
+                      'Chords.wav',
+                      'FX, Ambience, Drones.wav'
                   ]
               },
-              "Set Me Free": {
-                  "vocals": ["Vox.wav"],
-                  "drums": [
-                      "Hats.wav",
-                      "Kick.wav",
-                      "Snare.wav"
+              'Set Me Free': {
+                  'vocals': ['Vox.wav'],
+                  'drums': [
+                      'Hats.wav',
+                      'Kick.wav',
+                      'Snare.wav'
                   ],
-                  "bass": ["Bass.wav"],
-                  "other": [
-                      "Lead Fill.wav",
-                      "Ambience, FX, Drones.wav",
-                      "Pluck.wav"
+                  'bass': ['Bass.wav'],
+                  'other': [
+                      'Lead Fill.wav',
+                      'Ambience, FX, Drones.wav',
+                      'Pluck.wav'
                   ]
               },
-              "Ronin": {
-                  "vocals": [
-                      "Ronin ft. KXNE Stems - Acappella.wav"
-                  ],
-                  "drums": [
-                      "Ronin ft. KXNE Stems - Drums.wav"
-                  ],
-                  "bass": [
-                      "Ronin ft. KXNE Stems - 808.wav"
-                  ],
-                  "other": [
-                      "Ronin ft. KXNE Stems - Main Loop.wav",
-                      "Ronin ft. KXNE Stems - Plucks.wav"
+              'Ronin': {
+                  k: [
+                      'Ronin ft. KXNE Stems - ' + v + '.wav'
+                      for v in vs
                   ]
+                  for k, vs in {
+                      'vocals': ['Acappella'],
+                      'drums': ['Drums'],
+                      'bass': ['808'],
+                      'other': ['Main Loop', 'Plucks']
+                  }.items()
               }
           }
 
-          with ZipFile("dataset.zip") as z:
+          with ZipFile('dataset.zip') as z:
               for track, mapping in tracks.items():
                   parts = {}
                   lengths = set()
@@ -112,122 +109,300 @@ jobs:
                               and Path(n).name == name
                           ]
 
-                          if len(matches) != 1:
-                              raise RuntimeError(
-                                  f"Missing or ambiguous: {track}/{name}"
-                              )
+                          assert len(matches) == 1, (
+                              track, name, matches
+                          )
 
-                          audio, rate = sf.read(
+                          a, rate = sf.read(
                               io.BytesIO(z.read(matches[0])),
-                              dtype="float32",
+                              dtype='float32',
                               always_2d=True
                           )
 
                           assert rate == 44100
+                          assert np.isfinite(a).all()
 
-                          if audio.shape[1] == 1:
-                              audio = np.repeat(audio, 2, axis=1)
+                          if a.shape[1] == 1:
+                              a = np.repeat(a, 2, axis=1)
 
-                          assert audio.shape[1] == 2
-                          assert np.isfinite(audio).all()
+                          assert a.shape[1] == 2
 
-                          lengths.add(len(audio))
-                          signals.append(audio)
+                          lengths.add(len(a))
+                          signals.append(a)
 
                       parts[stem] = signals
 
-                  if len(lengths) != 1:
-                      raise RuntimeError(
-                          f"Unaligned stems: {track}"
-                      )
+                  assert len(lengths) == 1, (
+                      track, lengths
+                  )
 
                   length = lengths.pop()
 
-                  split = (
-                      "val" if track == "Ronin"
-                      else "train"
-                  )
+                  dest = Path('data') / (
+                      'val' if track == 'Ronin'
+                      else 'train'
+                  ) / track
 
-                  dest = Path("data") / split / track
-                  dest.mkdir(parents=True, exist_ok=True)
+                  dest.mkdir(
+                      parents=True,
+                      exist_ok=True
+                  )
 
                   for stem in stems:
-                      audio = np.zeros(
-                          (length, 2),
-                          dtype=np.float32
+                      a = np.zeros(
+                          (length, 2), np.float32
                       )
 
-                      for signal in parts.get(stem, []):
-                          audio += signal
+                      for s in parts.get(stem, []):
+                          a += s
 
                       sf.write(
-                          dest / f"{stem}.wav",
-                          audio,
-                          44100,
-                          subtype="FLOAT"
+                          dest / (stem + '.wav'),
+                          a, 44100,
+                          subtype='FLOAT'
                       )
 
-                  print(
-                      f"PREPARED: {split}/{track}",
-                      flush=True
+                  print('PREPARED:', track)
+          PY
+                - name: Expand vocal diversity with aligned remixes
+        run: |
+          python <<'PY'
+          import io
+          import math
+          import random
+          from pathlib import Path
+          from zipfile import ZipFile
+          import numpy as np
+          import soundfile as sf
+          from scipy.signal import resample_poly
+
+          rng = random.Random(2026)
+          rate = 44100
+          frames = 4 * rate
+
+          names = (
+              'vocals', 'drums', 'bass',
+              'guitar', 'piano', 'other'
+          )
+
+          root = Path('data/train')
+
+          originals = [
+              root / 'Under My Skin',
+              root / 'Set Me Free'
+          ]
+
+          def rms(a):
+              return float(
+                  np.sqrt(
+                      np.mean(a.astype(np.float64) ** 2)
                   )
+              )
+
+          def backing():
+              for _ in range(100):
+                  folder = rng.choice(originals)
+
+                  length = sf.info(
+                      folder / 'vocals.wav'
+                  ).frames
+
+                  start = rng.randint(
+                      0, length - frames
+                  )
+
+                  parts = [
+                      sf.read(
+                          folder / (s + '.wav'),
+                          start=start,
+                          frames=frames,
+                          dtype='float32',
+                          always_2d=True
+                      )[0]
+                      for s in names
+                  ]
+
+                  if rms(sum(parts[1:])) > 0.003:
+                      return parts
+
+              raise RuntimeError(
+                  'No active backing segment'
+              )
+
+          def save(label, parts):
+              peak = max(
+                  float(np.max(np.abs(sum(parts)))),
+                  0.9
+              )
+
+              dest = root / label
+              dest.mkdir(exist_ok=False)
+
+              for name, a in zip(names, parts):
+                  assert a.shape == (frames, 2)
+                  assert np.isfinite(a).all()
+
+                  sf.write(
+                      dest / (name + '.wav'),
+                      a * (0.9 / peak),
+                      rate,
+                      subtype='FLOAT'
+                  )
+
+          with ZipFile('vocalset.zip') as z:
+              files = sorted(
+                  n for n in z.namelist()
+                  if n.lower().endswith('.wav')
+                  and '__MACOSX' not in n
+                  and not Path(n).name.startswith('._')
+              )
+
+              rng.shuffle(files)
+              count = 0
+
+              for f in files:
+                  a, sr = sf.read(
+                      io.BytesIO(z.read(f)),
+                      dtype='float32',
+                      always_2d=True
+                  )
+
+                  a = a.mean(axis=1)
+
+                  if sr != rate:
+                      g = math.gcd(sr, rate)
+
+                      a = resample_poly(
+                          a,
+                          rate // g,
+                          sr // g
+                      ).astype(np.float32)
+
+                  if len(a) < frames:
+                      continue
+
+                  start = rng.randint(
+                      0, len(a) - frames
+                  )
+
+                  a = a[start:start + frames]
+
+                  if not np.isfinite(a).all():
+                      continue
+
+                  if rms(a) < 0.003:
+                      continue
+
+                  parts = backing()
+                  music = rms(sum(parts[1:]))
+
+                  gain = (
+                      music *
+                      10 ** (rng.uniform(-6, 3) / 20)
+                      / max(rms(a), 1e-7)
+                  )
+
+                  pan = rng.uniform(-0.18, 0.18)
+
+                  parts[0] = np.stack(
+                      (
+                          a * (1 + pan),
+                          a * (1 - pan)
+                      ),
+                      axis=1
+                  ) * gain
+
+                  save(
+                      f'vocalset_{count:03d}',
+                      parts
+                  )
+
+                  save(
+                      f'original_excerpt_{count:03d}',
+                      backing()
+                  )
+
+                  count += 1
+
+                  if count == 96:
+                      break
+
+              assert count == 96, (
+                  f'Only {count} usable singing clips'
+              )
+
+          print(
+              f'Prepared {count} singing remixes '
+              f'and {count} original excerpts.'
+          )
           PY
 
-      - name: Train original EVA-Sonic weights
+      - name: Train EVA-Sonic v0.3
         run: |
           mkdir -p output
 
           python tools/train.py \
             --train data/train \
             --val data/val \
-            --epochs 8 \
-            --samples 128 \
+            --epochs 12 \
+            --samples 256 \
             --batch 4 \
             --seconds 2 \
             --device cpu \
             --out output/weights.eva
 
-      - name: Verify generated weights
-        run: |
           test -s output/weights.eva
 
-          sha256sum output/weights.eva \
-            > output/weights.sha256
+          cd output
+          sha256sum weights.eva > weights.sha256
 
-          ls -lh output/
+      - name: Save training data attribution
+        run: |
+          cat > output/TRAINING-DATA.txt <<'NOTICE'
+          EVA-Sonic v0.3 Research Model
+          Not production validated.
 
-          echo "EVA-SONIC RESEARCH TRAINING COMPLETE"
+          VocalSet v1.1:
+          Julia Wilkins, Prem Seetharaman,
+          Alison Wahl, Bryan Pardo.
+          https://doi.org/10.5281/zenodo.1203819
+          License: CC BY 4.0
+          https://creativecommons.org/licenses/by/4.0/
 
-      - name: Save EVA-Sonic model to Releases
+          OnAir Music Dataset:
+          https://github.com/sevagh/OnAir-Music-Dataset
+          License: CC BY-SA 4.0
+          https://creativecommons.org/licenses/by-sa/4.0/
+
+          Recordings cropped, resampled,
+          gain adjusted, panned and remixed.
+
+          Commercial model licensing requires
+          separate assessment.
+          NOTICE
+
+      - name: Save research model to Releases
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          test -s output/weights.eva
-
           TAG="eva-sonic-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
 
           gh release create "$TAG" \
             output/weights.eva \
             output/weights.sha256 \
+            output/TRAINING-DATA.txt \
             --target "$GITHUB_SHA" \
-            --title "EVA-Sonic Research Model" \
-            --notes "Original research weights. Separation quality and Android performance validation pending." \
+            --title "EVA-Sonic v0.3 Research Model" \
+            --notes "Research weights. Quality and mobile speed not yet verified." \
             --prerelease \
             --latest=false
-
-      - name: Verify saved release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          TAG="eva-sonic-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
 
           mkdir -p release-check
 
           gh release download "$TAG" \
-            --pattern "weights.eva" \
+            --pattern weights.eva \
             --dir release-check
 
           cmp output/weights.eva release-check/weights.eva
 
-          echo "MODEL RELEASE VERIFIED"
-          echo "EVA-SONIC TRAINING AND STORAGE SUCCESSFUL"
+          echo "EVA-SONIC V0.3 MODEL VERIFIED AND SAVED"
