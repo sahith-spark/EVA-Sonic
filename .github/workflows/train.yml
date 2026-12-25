@@ -164,7 +164,7 @@ jobs:
 
                   print('PREPARED:', track)
           PY
-                - name: Expand vocal diversity with aligned remixes
+      - name: Expand vocal diversity with aligned remixes
         run: |
           python <<'PY'
           import io
