@@ -1,0 +1,312 @@
+name: EVA-Sonic Audio Quality Evaluation
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  evaluate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          pip install numpy soundfile
+
+      - name: Download trained EVA-Sonic model
+        run: |
+          mkdir -p model
+
+          TAG=$(gh release list --limit 100 \
+            --json tagName \
+            --jq '[.[] | select(.tagName | startswith("eva-sonic-"))][0].tagName')
+
+          test -n "$TAG"
+          test "$TAG" != "null"
+
+          echo "MODEL_TAG=$TAG" >> "$GITHUB_ENV"
+
+          gh release download "$TAG" \
+            --pattern "weights.eva" \
+            --dir model
+
+          test -s model/weights.eva
+
+      - name: Compile own native engine
+        run: |
+          cmake -S . -B build \
+            -DCMAKE_BUILD_TYPE=Release
+
+          cmake --build build -j2
+
+      - name: Download validation audio
+        run: |
+          curl --fail --location --retry 2 \
+            "https://media.githubusercontent.com/media/sevagh/OnAir-Music-Dataset/main/OnAir-Music-Dataset-v4-misc.zip" \
+            -o dataset.zip
+
+      - name: Evaluate actual vocal separation
+        run: |
+          python <<'PY'
+          import io
+          import json
+          import time
+          import subprocess
+          import numpy as np
+          import soundfile as sf
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          RATE = 44100
+          OUT = Path("evaluation")
+          OUT.mkdir(exist_ok=True)
+
+          names = [
+              "vocals", "drums", "bass",
+              "guitar", "piano", "other"
+          ]
+
+          mapping = {
+              "vocals": ["Acappella"],
+              "drums": ["Drums"],
+              "bass": ["808"],
+              "guitar": [],
+              "piano": [],
+              "other": ["Main Loop", "Plucks"]
+          }
+
+          sources = {}
+
+          with ZipFile("dataset.zip") as z:
+              for stem, parts in mapping.items():
+                  signals = []
+
+                  for part in parts:
+                      filename = (
+                          "Ronin ft. KXNE Stems - "
+                          + part + ".wav"
+                      )
+
+                      matches = [
+                          n for n in z.namelist()
+                          if Path(n).name == filename
+                      ]
+
+                      assert len(matches) == 1, filename
+
+                      audio, sr = sf.read(
+                          io.BytesIO(z.read(matches[0])),
+                          dtype="float32",
+                          always_2d=True
+                      )
+
+                      assert sr == RATE
+
+                      if audio.shape[1] == 1:
+                          audio = np.repeat(audio, 2, axis=1)
+
+                      assert audio.shape[1] == 2
+                      assert np.isfinite(audio).all()
+
+                      signals.append(audio)
+
+                  if signals:
+                      assert len({
+                          len(x) for x in signals
+                      }) == 1
+
+                      sources[stem] = np.sum(
+                          signals, axis=0
+                      ).astype("float32")
+
+          vocals = sources["vocals"]
+          length = len(vocals)
+
+          for stem in names:
+              if stem not in sources:
+                  sources[stem] = np.zeros_like(vocals)
+
+              assert len(sources[stem]) == length
+
+          seconds = min(30, length / RATE)
+          frames = int(seconds * RATE)
+
+          starts = range(
+              0, length - frames + 1, RATE
+          )
+
+          start = max(
+              starts,
+              key=lambda i: float(
+                  np.mean(vocals[i:i+frames] ** 2)
+              )
+          )
+
+          reference = np.stack([
+              sources[s][start:start+frames]
+              for s in names
+          ])
+
+          mixture = reference.sum(axis=0)
+
+          gain = min(
+              1.0,
+              0.9 / max(
+                  float(np.max(np.abs(mixture))),
+                  1e-8
+              )
+          )
+
+          reference *= gain
+          mixture *= gain
+
+          mixture.astype("<f4").tofile("input.f32")
+
+          begin = time.perf_counter()
+
+          subprocess.run([
+              "build/eva_sonic_cli",
+              "model/weights.eva",
+              "input.f32",
+              str(OUT / "stem")
+          ], check=True)
+
+          elapsed = time.perf_counter() - begin
+
+          estimates = {}
+
+          for stem in names + ["instrumental"]:
+              audio = np.fromfile(
+                  OUT / f"stem_{stem}.f32",
+                  dtype="<f4"
+              ).reshape(-1, 2)
+
+              assert audio.shape == mixture.shape
+              assert np.isfinite(audio).all()
+
+              estimates[stem] = audio
+
+              sf.write(
+                  OUT / f"{stem}.wav",
+                  audio, RATE,
+                  subtype="FLOAT"
+              )
+
+          def sdr(target, estimate):
+              signal = np.sum(
+                  target.astype("float64") ** 2
+              )
+              error = np.sum(
+                  (target - estimate).astype("float64") ** 2
+              )
+
+              return float(
+                  10 * np.log10(
+                      (signal + 1e-12) /
+                      (error + 1e-12)
+                  )
+              )
+
+          true_vocals = reference[0]
+          true_music = reference[1:].sum(axis=0)
+
+          vocal_gain = (
+              sdr(true_vocals, estimates["vocals"])
+              - sdr(true_vocals, mixture)
+          )
+
+          instrumental_gain = (
+              sdr(true_music, estimates["instrumental"])
+              - sdr(true_music, mixture)
+          )
+
+          reconstruction = sum(
+              estimates[s] for s in names
+          )
+
+          reconstruction_error = float(
+              np.max(np.abs(reconstruction - mixture))
+          )
+
+          metrics = {
+              "audio_seconds": seconds,
+              "processing_seconds": elapsed,
+              "desktop_speed_ratio": seconds / elapsed,
+              "vocal_sdr_improvement_db": vocal_gain,
+              "instrumental_sdr_improvement_db":
+                  instrumental_gain,
+              "reconstruction_error": reconstruction_error,
+              "research_quality_gate": (
+                  vocal_gain >= 3
+                  and instrumental_gain >= 3
+                  and reconstruction_error < 0.001
+              )
+          }
+
+          sf.write(
+              OUT / "original.wav",
+              mixture, RATE,
+              subtype="FLOAT"
+          )
+
+          sf.write(
+              OUT / "reference_instrumental.wav",
+              true_music, RATE,
+              subtype="FLOAT"
+          )
+
+          for p in OUT.glob("*.f32"):
+              p.unlink()
+
+          (OUT / "metrics.json").write_text(
+              json.dumps(metrics, indent=2)
+          )
+
+          (OUT / "SOURCE.txt").write_text(
+              "OnAir Music Dataset - Ronin ft. KXNE\n"
+              "https://github.com/sevagh/OnAir-Music-Dataset\n"
+              "Research evaluation excerpt and modified stems.\n"
+              "Dataset license: CC BY-SA 4.0.\n"
+          )
+
+          print(json.dumps(metrics, indent=2))
+
+          with open(
+              "quality_gate.txt", "w"
+          ) as f:
+              f.write(
+                  "PASS" if metrics["research_quality_gate"]
+                  else "FAIL"
+              )
+          PY
+
+      - name: Save audio samples to private release
+        run: |
+          ZIP="EVA-Sonic-Evaluation-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.zip"
+
+          zip -q -j "$ZIP" evaluation/*
+
+          gh release upload "$MODEL_TAG" "$ZIP"
+
+      - name: Check separation quality
+        run: |
+          cat evaluation/metrics.json
+
+          if [ "$(cat quality_gate.txt)" != "PASS" ]; then
+            echo "MODEL QUALITY INSUFFICIENT"
+            exit 1
+          fi
+
+          echo "RESEARCH QUALITY GATE PASSED"
