@@ -1,0 +1,198 @@
+name: EVA-Sonic AI Training
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  train:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    env:
+      OMP_NUM_THREADS: "2"
+      MKL_NUM_THREADS: "2"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install training dependencies
+        run: |
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install numpy soundfile
+
+      - name: Download real music training data
+        run: |
+          curl --fail --location --retry 2 \
+            "https://media.githubusercontent.com/media/sevagh/OnAir-Music-Dataset/main/OnAir-Music-Dataset-v4-misc.zip" \
+            -o dataset.zip
+
+          unzip -tq dataset.zip
+
+      - name: Prepare aligned music stems
+        run: |
+          python <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile
+          import io
+          import numpy as np
+          import soundfile as sf
+
+          stems = (
+              "vocals", "drums", "bass",
+              "guitar", "piano", "other"
+          )
+
+          tracks = {
+              "Under My Skin": {
+                  "vocals": ["Vox.wav"],
+                  "drums": [
+                      "Break Drums.wav",
+                      "Build Drums.wav",
+                      "Kick.wav", "Snare.wav"
+                  ],
+                  "bass": ["Bass.wav"],
+                  "guitar": ["Guitar.wav"],
+                  "piano": ["Piano.wav"],
+                  "other": [
+                      "Chords.wav",
+                      "FX, Ambience, Drones.wav"
+                  ]
+              },
+              "Set Me Free": {
+                  "vocals": ["Vox.wav"],
+                  "drums": [
+                      "Hats.wav", "Kick.wav",
+                      "Snare.wav"
+                  ],
+                  "bass": ["Bass.wav"],
+                  "other": [
+                      "Lead Fill.wav",
+                      "Ambience, FX, Drones.wav",
+                      "Pluck.wav"
+                  ]
+              },
+              "Ronin": {
+                  "vocals": [
+                      "Ronin ft. KXNE Stems - Acappella.wav"
+                  ],
+                  "drums": [
+                      "Ronin ft. KXNE Stems - Drums.wav"
+                  ],
+                  "bass": [
+                      "Ronin ft. KXNE Stems - 808.wav"
+                  ],
+                  "other": [
+                      "Ronin ft. KXNE Stems - Main Loop.wav",
+                      "Ronin ft. KXNE Stems - Plucks.wav"
+                  ]
+              }
+          }
+
+          with ZipFile("dataset.zip") as z:
+              for track, mapping in tracks.items():
+                  parts = {}
+                  lengths = set()
+
+                  for stem, names in mapping.items():
+                      signals = []
+
+                      for name in names:
+                          matches = [
+                              n for n in z.namelist()
+                              if track.lower() in n.lower()
+                              and Path(n).name == name
+                          ]
+
+                          if len(matches) != 1:
+                              raise RuntimeError(
+                                  f"Missing or ambiguous: {track}/{name}"
+                              )
+
+                          audio, rate = sf.read(
+                              io.BytesIO(z.read(matches[0])),
+                              dtype="float32",
+                              always_2d=True
+                          )
+
+                          assert rate == 44100
+
+                          if audio.shape[1] == 1:
+                              audio = np.repeat(audio, 2, axis=1)
+
+                          assert audio.shape[1] == 2
+                          assert np.isfinite(audio).all()
+
+                          lengths.add(len(audio))
+                          signals.append(audio)
+
+                      parts[stem] = signals
+
+                  if len(lengths) != 1:
+                      raise RuntimeError(
+                          f"Unaligned stems: {track}"
+                      )
+
+                  length = lengths.pop()
+
+                  split = (
+                      "val" if track == "Ronin"
+                      else "train"
+                  )
+
+                  dest = Path("data") / split / track
+                  dest.mkdir(parents=True, exist_ok=True)
+
+                  for stem in stems:
+                      audio = np.zeros(
+                          (length, 2),
+                          dtype=np.float32
+                      )
+
+                      for signal in parts.get(stem, []):
+                          audio += signal
+
+                      sf.write(
+                          dest / f"{stem}.wav",
+                          audio, 44100,
+                          subtype="FLOAT"
+                      )
+
+                  print(
+                      f"PREPARED: {split}/{track}",
+                      flush=True
+                  )
+          PY
+
+      - name: Train original EVA-Sonic weights
+        run: |
+          python tools/train.py \
+            --train data/train \
+            --val data/val \
+            --epochs 8 \
+            --samples 128 \
+            --batch 4 \
+            --seconds 2 \
+            --device cpu \
+            --out output/weights.eva
+
+      - name: Verify generated weights
+        run: |
+          test -s output/weights.eva
+          sha256sum output/weights.eva
+
+          echo "EVA-SONIC RESEARCH TRAINING COMPLETE"
+          echo "Audio quality and Android speed not yet verified"
+
+      - name: Upload research model
+        uses: actions/upload-artifact@v4
+        with:
+          name: EVA-Sonic-Research-Weights
+          path: output/weights.eva
+          retention-days: 7
