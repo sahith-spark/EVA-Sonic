@@ -1,0 +1,36 @@
+name: EVA-Sonic Core Verification
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'src/**'
+      - 'tools/**'
+      - 'CMakeLists.txt'
+      - '.github/workflows/verify.yml'
+      - 'requirements.txt'
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install numpy soundfile
+
+      - name: Compile EVA-Sonic
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j2
+
+      - name: Verify native engine
+        run: |
+          OMP_NUM_THREADS=1 python tools/selftest.py build/eva_sonic_cli
