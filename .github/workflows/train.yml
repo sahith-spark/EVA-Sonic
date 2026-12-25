@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   train:
@@ -55,7 +55,8 @@ jobs:
                   "drums": [
                       "Break Drums.wav",
                       "Build Drums.wav",
-                      "Kick.wav", "Snare.wav"
+                      "Kick.wav",
+                      "Snare.wav"
                   ],
                   "bass": ["Bass.wav"],
                   "guitar": ["Guitar.wav"],
@@ -68,7 +69,8 @@ jobs:
               "Set Me Free": {
                   "vocals": ["Vox.wav"],
                   "drums": [
-                      "Hats.wav", "Kick.wav",
+                      "Hats.wav",
+                      "Kick.wav",
                       "Snare.wav"
                   ],
                   "bass": ["Bass.wav"],
@@ -160,7 +162,8 @@ jobs:
 
                       sf.write(
                           dest / f"{stem}.wav",
-                          audio, 44100,
+                          audio,
+                          44100,
                           subtype="FLOAT"
                       )
 
@@ -172,6 +175,8 @@ jobs:
 
       - name: Train original EVA-Sonic weights
         run: |
+          mkdir -p output
+
           python tools/train.py \
             --train data/train \
             --val data/val \
@@ -185,14 +190,44 @@ jobs:
       - name: Verify generated weights
         run: |
           test -s output/weights.eva
-          sha256sum output/weights.eva
+
+          sha256sum output/weights.eva \
+            > output/weights.sha256
+
+          ls -lh output/
 
           echo "EVA-SONIC RESEARCH TRAINING COMPLETE"
-          echo "Audio quality and Android speed not yet verified"
 
-      - name: Upload research model
-        uses: actions/upload-artifact@v4
-        with:
-          name: EVA-Sonic-Research-Weights
-          path: output/weights.eva
-          retention-days: 7
+      - name: Save EVA-Sonic model to Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          test -s output/weights.eva
+
+          TAG="eva-sonic-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+          gh release create "$TAG" \
+            output/weights.eva \
+            output/weights.sha256 \
+            --target "$GITHUB_SHA" \
+            --title "EVA-Sonic Research Model" \
+            --notes "Original research weights. Separation quality and Android performance validation pending." \
+            --prerelease \
+            --latest=false
+
+      - name: Verify saved release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="eva-sonic-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+          mkdir -p release-check
+
+          gh release download "$TAG" \
+            --pattern "weights.eva" \
+            --dir release-check
+
+          cmp output/weights.eva release-check/weights.eva
+
+          echo "MODEL RELEASE VERIFIED"
+          echo "EVA-SONIC TRAINING AND STORAGE SUCCESSFUL"
